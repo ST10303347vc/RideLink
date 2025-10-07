@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.launchIn
 import javax.inject.Inject
 
 sealed class SettingsUiState {
@@ -30,26 +33,29 @@ class SettingsViewModel @Inject constructor(
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
     init {
-        loadUserData()
-    }
-
-    fun loadUserData() {
-        viewModelScope.launch {
-            _uiState.value = SettingsUiState.Loading
-            try {
-                // Call the suspend version that returns User?
-                val user = authRepository.getCurrentUserSync()
-                if (user != null) {
-                    _uiState.value = SettingsUiState.Success(user)
-                } else {
-                    _uiState.value = SettingsUiState.Error("User not found")
+        // FIX: Subscribe to the flow to wait for the user object to be ready.
+        authenticationManager.currentUser
+            .onEach { user ->
+                when (user) {
+                    null -> _uiState.value = SettingsUiState.Error("User not found or logged out")
+                    else -> _uiState.value = SettingsUiState.Success(user)
                 }
-            } catch (e: Exception) {
+            }
+            .catch { e ->
                 _uiState.value = SettingsUiState.Error(
                     e.message ?: "Failed to load user data"
                 )
             }
-        }
+            .launchIn(viewModelScope)
+    }
+
+    /**
+     * Now serves as a simple manual refresh trigger.
+     */
+    fun loadUserData() {
+        // Force a refresh of the user data, which will push the new state to the flow above.
+        _uiState.value = SettingsUiState.Loading
+        authenticationManager.refreshUser()
     }
 
     fun updateDisplayName(newDisplayName: String) {

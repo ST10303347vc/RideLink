@@ -3,7 +3,6 @@ package com.app.ridelink
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,29 +23,29 @@ import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
-    
+
     @Inject
     lateinit var authenticationManager: AuthenticationManager
-    
+
     @Inject
     lateinit var themeManager: ThemeManager
-    
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             val isDarkTheme by themeManager.isDarkTheme.collectAsState(initial = false)
             val isSystemTheme by themeManager.isSystemTheme.collectAsState(initial = true)
-            
+
             val shouldUseDarkTheme = if (isSystemTheme) {
                 isSystemInDarkTheme()
             } else {
                 isDarkTheme
             }
-            
+
             RideLinkTheme(darkTheme = shouldUseDarkTheme) {
                 val authState by authenticationManager.authState.collectAsState()
                 val navController = rememberNavController()
-                
+
                 when (authState) {
                     AuthState.Loading -> {
                         Box(
@@ -62,19 +61,13 @@ class MainActivity : ComponentActivity() {
                             startDestination = Screen.Main.route
                         )
                     }
-                    AuthState.Unauthenticated -> {
+                    // FIX: Route Unauthenticated and Error states to the Login screen.
+                    // The LoginScreen handles displaying the error from its ViewModel if an error occurred.
+                    AuthState.Unauthenticated, is AuthState.Error -> {
                         RideLinkNavigation(
                             navController = navController,
                             startDestination = Screen.Login.route
                         )
-                    }
-                    is AuthState.Error -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator()
-                        }
                     }
                 }
             }

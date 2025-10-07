@@ -46,8 +46,8 @@ class ChatViewModel @Inject constructor(
             .combine(_uiState.filter { it.currentUserId != null }.map { it.currentUserId!! }) { conversationId, currentUserId ->
                 // Create a Flow that combines conversation details and messages for the specific conversation
                 try {
-                    val detailsFlow = messagingRepository.getconversa(conversationId)
-                        .map { it ?: throw Exception("Conversation details not found.") }
+                    val detailsFlow = messagingRepository.getConversationDetails(conversationId)
+
 
                     val messagesFlow = messagingRepository.getMessagesForConversation(conversationId)
 

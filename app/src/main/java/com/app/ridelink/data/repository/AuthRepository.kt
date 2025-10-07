@@ -9,6 +9,7 @@ import com.google.android.gms.auth.api.signin.GoogleSignInAccount
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOf
@@ -16,6 +17,7 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.channels.awaitClose
 import javax.inject.Inject
 import javax.inject.Singleton
+import android.util.Log // NEW IMPORT FOR DEBUGGING
 
 sealed class AuthResult {
     data class Success(val user: User) : AuthResult()
@@ -30,6 +32,8 @@ class AuthRepository @Inject constructor(
     private val googleSignInManager: GoogleSignInManager,
     private val context: Context
 ) {
+
+    // ... (omitted getAuthState and getCurrentUserFromFirestore)
 
     fun getAuthState(): Flow<com.google.firebase.auth.FirebaseUser?> = callbackFlow {
         val authStateListener = FirebaseAuth.AuthStateListener { firebaseAuth ->
@@ -62,6 +66,7 @@ class AuthRepository @Inject constructor(
                 Result.failure(accountResult.exceptionOrNull() ?: Exception("Google Sign-In failed"))
             }
         } catch (e: Exception) {
+            Log.e("AuthRepo", "handleGoogleSignInResult failed: ${e.message}", e) // Added Debug Log
             Result.failure(e)
         }
     }
@@ -81,12 +86,21 @@ class AuthRepository @Inject constructor(
                 isEmailVerified = firebaseUser.isEmailVerified
             )
 
-            saveUserToFirestore(user)
+            // Attempt to create profile. This is the critical step.
+            val profileResult = createOrUpdateProfile(user)
+            if (profileResult.isFailure) {
+                // Throw the exception from profile creation so it gets caught below
+                throw profileResult.exceptionOrNull() ?: Exception("Failed to save user profile to Firestore.")
+            }
+
             Result.success(user)
         } catch (e: Exception) {
+            Log.e("AuthRepo", "Google Credential Sign-In/Profile Write Failed: ${e.message}", e) // Added Debug Log
             Result.failure(e)
         }
     }
+
+    // ... (omitted signInWithEmail and registerWithEmail)
 
     suspend fun signInWithEmail(email: String, password: String): Result<Unit> {
         return try {
@@ -109,7 +123,8 @@ class AuthRepository @Inject constructor(
                 isEmailVerified = firebaseUser.isEmailVerified
             )
 
-            saveUserToFirestore(user)
+            // FIX: Ensure the profile document is created/updated
+            createOrUpdateProfile(user)
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -130,9 +145,28 @@ class AuthRepository @Inject constructor(
         googleSignInManager.signOut()
     }
 
+    /**
+     * Replaced simple set() with merge for profile updates.
+     */
     suspend fun saveUserToFirestore(user: User) {
-        firestore.collection("users").document(user.id).set(user).await()
+        // Use MERGE to avoid accidentally deleting other fields on the User document
+        firestore.collection("users").document(user.id).set(user, SetOptions.merge()).await()
     }
+
+    /**
+     * Added function to ensure a profile document exists or is created with basic data.
+     */
+    suspend fun createOrUpdateProfile(user: User): Result<Unit> {
+        return try {
+            firestore.collection("users").document(user.id).set(user, SetOptions.merge()).await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e("AuthRepo", "Firestore createOrUpdateProfile failed: ${e.message}", e) // Added Debug Log
+            Result.failure(e)
+        }
+    }
+
+    // ... (omitted updateUserProfile and other functions)
 
     suspend fun updateUserProfile(user: User): Result<Unit> {
         return try {

@@ -51,16 +51,34 @@ class AuthenticationManager @Inject constructor(
             authRepository.getAuthState().collectLatest { firebaseUser ->
                 if (firebaseUser != null) {
                     try {
-                        // Once authenticated by Firebase Auth, fetch the full User document from Firestore
-                        // We use the suspend function here.
-                        val user = authRepository.getCurrentUserFromFirestore(firebaseUser.uid)
+                        // 1. Fetch the full User document from Firestore
+                        var user = authRepository.getCurrentUserFromFirestore(firebaseUser.uid)
+
+                        if (user == null) {
+                            // 2. FIX: Profile document is missing (first sign-in via Google/Email)
+                            val baseUser = User(
+                                id = firebaseUser.uid,
+                                email = firebaseUser.email ?: "",
+                                displayName = firebaseUser.displayName,
+                                photoUrl = firebaseUser.photoUrl?.toString(),
+                                phoneNumber = firebaseUser.phoneNumber,
+                                isEmailVerified = firebaseUser.isEmailVerified
+                            )
+
+                            // Create the missing profile document
+                            authRepository.createOrUpdateProfile(baseUser)
+
+                            // Re-fetch the newly created profile
+                            user = authRepository.getCurrentUserFromFirestore(firebaseUser.uid)
+                        }
+
                         if (user != null) {
                             _currentUser.value = user
                             _authState.value = AuthState.Authenticated(user)
                         } else {
-                            // User is authenticated in Firebase Auth, but their profile document is missing in Firestore
-                            _authState.value = AuthState.Error("User authenticated but profile data missing. Please try logging in again.")
-                            authRepository.signOut() // Force sign out to prevent broken state
+                            // Should not happen after attempt to create, but keeps fallback
+                            _authState.value = AuthState.Error("Profile creation failed. Please re-authenticate.")
+                            // REMOVED: authRepository.signOut() - let the user retry from the login screen
                         }
                     } catch (e: Exception) {
                         _authState.value = AuthState.Error(e.message ?: "Data fetch failed")

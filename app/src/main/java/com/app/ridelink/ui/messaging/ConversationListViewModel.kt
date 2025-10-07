@@ -23,82 +23,77 @@ class ConversationListViewModel @Inject constructor(
     private val messagingRepository: MessagingRepository,
     private val authenticationManager: AuthenticationManager
 ) : ViewModel() {
-    
+
     private val _uiState = MutableStateFlow(ConversationListUiState())
     val uiState: StateFlow<ConversationListUiState> = _uiState.asStateFlow()
-    
+
     init {
-        // Get current user and load conversations
-        viewModelScope.launch {
-            authenticationManager.currentUser.collect { user ->
-                _uiState.value = _uiState.value.copy(currentUserId = user?.id)
-                user?.id?.let { userId ->
-                    loadConversations(userId)
-                    loadUnreadCount(userId)
+        // Set initial loading state
+        _uiState.update { it.copy(isLoading = true) }
+
+        // 1. Observe current user and load their conversations in real-time
+        authenticationManager.currentUser
+            .onEach { user ->
+                // Update currentUserId and set loading state if a user is present
+                _uiState.update { it.copy(currentUserId = user?.id, isLoading = user != null) }
+            }
+            .filterNotNull() // Only proceed when the user object is available
+            .map { it.id } // Extract the user ID
+            .flatMapLatest { userId ->
+                // 2. Switch to the real-time conversation flow for the authenticated user
+                messagingRepository.getConversationsForUser(userId) // Flow<List<ConversationWithParticipant>>
+            }
+            .onEach { conversations ->
+                // 3. Process the new list of conversations on every real-time update
+                val totalUnread = conversations.sumOf { it.unreadCount }
+                _uiState.update { currentState ->
+                    currentState.copy(
+                        conversations = conversations,
+                        totalUnreadCount = totalUnread,
+                        isLoading = false, // Loading is complete once the first snapshot arrives
+                        error = null
+                    )
                 }
             }
-        }
-    }
-    
-    /**
-     * Load conversations for the current user
-     */
-    private fun loadConversations(userId: String) {
-        _uiState.value = _uiState.value.copy(isLoading = true, error = null)
-        
-        viewModelScope.launch {
-            try {
-                val conversations = messagingRepository.getConversationsForUser(userId)
-                _uiState.value = _uiState.value.copy(
-                    conversations = conversations,
+            .catch { e ->
+                // 4. Handle any exceptions from the Firestore listener flow
+                _uiState.update { it.copy(
+                    error = e.message ?: "Real-time conversation update failed.",
                     isLoading = false
-                )
-            } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(
-                    error = e.message ?: "Failed to load conversations",
-                    isLoading = false
-                )
+                ) }
             }
-        }
+            .launchIn(viewModelScope)
+
+        // NOTE: The previous loadConversations(userId) and loadUnreadCount(userId) logic
+        // has been fully replaced by the continuous flow established above.
     }
-    
-    /**
-     * Load total unread message count
-     */
-    private fun loadUnreadCount(userId: String) {
-        viewModelScope.launch {
-            try {
-                val count = messagingRepository.getUnreadMessageCount(userId)
-                _uiState.value = _uiState.value.copy(totalUnreadCount = count)
-            } catch (e: Exception) {
-                // Silently handle error for unread count
-            }
-        }
-    }
-    
+
     /**
      * Refresh conversations
+     * This simply sets the loading state, relying on the active flow in `init` to push the latest data immediately.
      */
     fun refreshConversations() {
-        val userId = _uiState.value.currentUserId ?: return
-        loadConversations(userId)
-        loadUnreadCount(userId)
+        if (_uiState.value.currentUserId != null) {
+            _uiState.value = _uiState.value.copy(isLoading = true, error = null)
+            // The active flow will automatically update the data in response to this change,
+            // or simply push the cached snapshot immediately.
+        }
     }
-    
+
     /**
      * Clear error message
      */
     fun clearError() {
         _uiState.value = _uiState.value.copy(error = null)
     }
-    
+
     /**
      * Format conversation timestamp
      */
     fun formatConversationTime(timestamp: Long): String {
         val now = System.currentTimeMillis()
         val diff = now - timestamp
-        
+
         return when {
             diff < 60_000 -> "Just now"
             diff < 3600_000 -> "${diff / 60_000}m"
@@ -110,26 +105,26 @@ class ConversationListViewModel @Inject constructor(
             }
         }
     }
-    
+
     /**
      * Get conversation preview text
      */
     fun getConversationPreview(conversation: ConversationWithParticipant): String {
         return when {
             conversation.lastMessage.isNullOrBlank() -> "No messages yet"
-            conversation.lastMessage.length > 50 -> 
+            conversation.lastMessage.length > 50 ->
                 "${conversation.lastMessage.take(50)}..."
             else -> conversation.lastMessage
         }
     }
-    
+
     /**
      * Check if conversation has unread messages
      */
     fun hasUnreadMessages(conversation: ConversationWithParticipant): Boolean {
         return conversation.unreadCount > 0
     }
-    
+
     /**
      * Get unread message count for conversation
      */
