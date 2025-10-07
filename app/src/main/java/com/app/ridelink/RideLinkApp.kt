@@ -14,8 +14,7 @@ import javax.inject.Inject
 @HiltAndroidApp
 class RideLinkApp : Application() {
     
-    @Inject
-    lateinit var databaseSeeder: DatabaseSeeder
+
     
     @Inject
     lateinit var authenticationManager: AuthenticationManager

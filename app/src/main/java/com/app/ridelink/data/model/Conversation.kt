@@ -1,63 +1,46 @@
 package com.app.ridelink.data.model
 
-import androidx.room.Entity
-import androidx.room.PrimaryKey
-import androidx.room.ForeignKey
-import androidx.room.Index
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.ServerTimestamp
+import java.util.Date
 
-@Entity(
-    tableName = "conversations",
-    foreignKeys = [
-        ForeignKey(
-            entity = User::class,
-            parentColumns = ["id"],
-            childColumns = ["user1Id"],
-            onDelete = ForeignKey.CASCADE
-        ),
-        ForeignKey(
-            entity = User::class,
-            parentColumns = ["id"],
-            childColumns = ["user2Id"],
-            onDelete = ForeignKey.CASCADE
-        )
-    ],
-    indices = [
-        Index(value = ["user1Id"]),
-        Index(value = ["user2Id"]),
-        Index(value = ["lastMessageTimestamp"]),
-        Index(value = ["rideId"])
-    ]
-)
+@IgnoreExtraProperties
 data class Conversation(
-    @PrimaryKey
-    val id: String,
-    val user1Id: String,
-    val user2Id: String,
-    val rideId: String? = null, // Optional: link to specific ride
+    val id: String = "",
+    val user1Id: String = "",
+    val user2Id: String = "",
+    val rideId: String? = null,
     val lastMessage: String? = null,
-    val lastMessageTimestamp: Long = System.currentTimeMillis(),
+    @ServerTimestamp
+    val lastMessageTimestamp: Date? = null, // Use Date for Firestore timestamping
     val lastMessageSenderId: String? = null,
     val unreadCount: Int = 0,
     val isActive: Boolean = true,
-    val createdAt: Long = System.currentTimeMillis()
-)
+    @ServerTimestamp
+    val createdAt: Date? = null
+) {
+    // Required no-argument constructor for Firestore deserialization
+    constructor() : this("")
+}
 
+// Data class used for displaying the conversation list in the UI (combined Firestore data)
 data class ConversationWithParticipant(
     val id: String,
     val user1Id: String,
     val user2Id: String,
     val rideId: String?,
     val lastMessage: String?,
-    val lastMessageTimestamp: Long,
+    val lastMessageTimestamp: Long, // Use Long for UI display logic (easier than Date)
     val lastMessageSenderId: String?,
     val unreadCount: Int,
     val isActive: Boolean,
-    val createdAt: Long,
+
     val participantName: String,
     val participantPhotoUrl: String?,
     val participantId: String
 )
 
+// Data class for detailed chat screen (combines Conversation + User + Message)
 data class ConversationDetails(
     val conversation: Conversation,
     val participant: User,

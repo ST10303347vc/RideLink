@@ -1,15 +1,16 @@
 package com.app.ridelink.auth
 
-
+import android.content.Intent
+import com.app.ridelink.data.model.User
+import com.app.ridelink.data.repository.AuthRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import com.app.ridelink.data.model.User
-import com.app.ridelink.data.repository.AuthRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -24,128 +25,128 @@ sealed class AuthState {
 class AuthenticationManager @Inject constructor(
     private val authRepository: AuthRepository
 ) {
-    private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    // We use Dispatchers.IO for the repository calls to Firestore and Auth
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
     private val _authState = MutableStateFlow<AuthState>(AuthState.Loading)
     val authState: StateFlow<AuthState> = _authState.asStateFlow()
 
     private val _currentUser = MutableStateFlow<User?>(null)
     val currentUser: StateFlow<User?> = _currentUser.asStateFlow()
-    
-    // Prototype mode for development - set to true to enable login bypass
+
+    // Toggle prototype bypass for local/dev builds
     private val isPrototypeMode = true
 
     init {
-        checkAuthenticationStatus()
+        // Start observing the Firebase Auth state immediately
+        observeAuthenticationStatus()
     }
 
-    private fun checkAuthenticationStatus() {
+    /**
+     * Observe the Firebase Auth state stream. This replaces the manual check.
+     */
+    private fun observeAuthenticationStatus() {
         scope.launch {
-            try {
-                val user = authRepository.getCurrentUserSync()
-                if (user != null) {
-                    _currentUser.value = user
-                    _authState.value = AuthState.Authenticated(user)
-                } else {
-                    _authState.value = AuthState.Unauthenticated
-                }
-            } catch (e: Exception) {
-                _authState.value = AuthState.Error(e.message ?: "Authentication check failed")
-            }
-        }
-    }
-
-    fun signInWithEmail(email: String, password: String) {
-        scope.launch {
-            _authState.value = AuthState.Loading
-            try {
-                val result = authRepository.signInWithEmail(email, password)
-                if (result.isSuccess) {
-                    val user = authRepository.getCurrentUserSync()
-                    if (user != null) {
-                        _currentUser.value = user
-                        _authState.value = AuthState.Authenticated(user)
-                    } else {
-                        _authState.value = AuthState.Error("Failed to retrieve user data")
+            // getAuthState() returns a Flow<FirebaseUser?> from AuthRepository
+            authRepository.getAuthState().collectLatest { firebaseUser ->
+                if (firebaseUser != null) {
+                    try {
+                        // Once authenticated by Firebase Auth, fetch the full User document from Firestore
+                        // We use the suspend function here.
+                        val user = authRepository.getCurrentUserFromFirestore(firebaseUser.uid)
+                        if (user != null) {
+                            _currentUser.value = user
+                            _authState.value = AuthState.Authenticated(user)
+                        } else {
+                            // User is authenticated in Firebase Auth, but their profile document is missing in Firestore
+                            _authState.value = AuthState.Error("User authenticated but profile data missing. Please try logging in again.")
+                            authRepository.signOut() // Force sign out to prevent broken state
+                        }
+                    } catch (e: Exception) {
+                        _authState.value = AuthState.Error(e.message ?: "Data fetch failed")
                     }
                 } else {
-                    _authState.value = AuthState.Error(
-                        result.exceptionOrNull()?.message ?: "Sign in failed"
-                    )
+                    _currentUser.value = null
+                    _authState.value = AuthState.Unauthenticated
                 }
-            } catch (e: Exception) {
-                _authState.value = AuthState.Error(e.message ?: "An unexpected error occurred")
             }
         }
     }
 
+    /** Sign in using email & password */
+    fun signInWithEmail(email: String, password: String) {
+        scope.launch {
+            _authState.value = AuthState.Loading // Set loading state manually
+            val result = authRepository.signInWithEmail(email, password)
+
+            // If authentication fails, display error. If successful, the observer handles the state change.
+            if (result.isFailure) {
+                _authState.value = AuthState.Error(
+                    result.exceptionOrNull()?.message ?: "Sign in failed"
+                )
+            }
+        }
+    }
+
+    /** Google Sign-in */
     fun getGoogleSignInIntent() = authRepository.getGoogleSignInIntent()
-    
-    fun handleGoogleSignInResult(data: android.content.Intent?) {
+
+    fun handleGoogleSignInResult(data: Intent?) {
         scope.launch {
             _authState.value = AuthState.Loading
-            try {
-                val result = authRepository.handleGoogleSignInResult(data)
-                if (result.isSuccess) {
-                    val user = result.getOrThrow()
-                    _currentUser.value = user
-                    _authState.value = AuthState.Authenticated(user)
-                } else {
-                    _authState.value = AuthState.Error(
-                        result.exceptionOrNull()?.message ?: "Google sign in failed"
-                    )
-                }
-            } catch (e: Exception) {
-                _authState.value = AuthState.Error(e.message ?: "An unexpected error occurred")
+            val result = authRepository.handleGoogleSignInResult(data)
+
+            if (result.isFailure) {
+                _authState.value = AuthState.Error(
+                    result.exceptionOrNull()?.message ?: "Google sign-in failed"
+                )
             }
         }
     }
 
+    /** Register new user */
     fun registerWithEmail(email: String, password: String, displayName: String) {
         scope.launch {
             _authState.value = AuthState.Loading
-            try {
-                val result = authRepository.registerWithEmail(email, password, displayName)
-                if (result.isSuccess) {
-                    val user = authRepository.getCurrentUserSync()
+            val result = authRepository.registerWithEmail(email, password, displayName)
+
+            if (result.isFailure) {
+                _authState.value = AuthState.Error(
+                    result.exceptionOrNull()?.message ?: "Registration failed"
+                )
+            }
+        }
+    }
+
+    /** Sign out user */
+    fun signOut() {
+        scope.launch {
+            // The observer will handle the state change back to Unauthenticated
+            authRepository.signOut()
+        }
+    }
+
+    /** Refresh current user data */
+    fun refreshUser() {
+        // Since we are observing the auth state, the best way to refresh is to trigger the
+        // full fetch manually if needed, or rely on the observer if Firebase Auth token changes.
+        // Forcing a data fetch here if a user is already authenticated:
+        _currentUser.value?.id?.let { userId ->
+            scope.launch {
+                try {
+                    val user = authRepository.getCurrentUserFromFirestore(userId)
                     if (user != null) {
                         _currentUser.value = user
                         _authState.value = AuthState.Authenticated(user)
-                    } else {
-                        _authState.value = AuthState.Error("Failed to retrieve user data")
                     }
-                } else {
-                    _authState.value = AuthState.Error(
-                        result.exceptionOrNull()?.message ?: "Registration failed"
-                    )
+                } catch (e: Exception) {
+                    // Log or handle refresh error silently
                 }
-            } catch (e: Exception) {
-                _authState.value = AuthState.Error(e.message ?: "An unexpected error occurred")
             }
         }
     }
 
-    fun signOut() {
-        scope.launch {
-            try {
-                authRepository.signOut()
-                _currentUser.value = null
-                _authState.value = AuthState.Unauthenticated
-            } catch (e: Exception) {
-                _authState.value = AuthState.Error(e.message ?: "Sign out failed")
-            }
-        }
-    }
-
-    fun clearError() {
-        if (_authState.value is AuthState.Error) {
-            _authState.value = AuthState.Unauthenticated
-        }
-    }
-
-    fun refreshUser() {
-        checkAuthenticationStatus()
-    }
-
+    /** Reset password */
     fun sendPasswordResetEmail(email: String, onResult: (Boolean, String?) -> Unit) {
         scope.launch {
             try {
@@ -156,38 +157,56 @@ class AuthenticationManager @Inject constructor(
                     onResult(false, result.exceptionOrNull()?.message ?: "Failed to send reset email")
                 }
             } catch (e: Exception) {
-                onResult(false, e.message ?: "An unexpected error occurred")
+                onResult(false, e.message ?: "Unexpected error occurred")
             }
         }
     }
-    
-    // TODO: Remove this development helper method before production release
-    // This is a temporary bypass for development testing
-    fun bypassLoginForPrototyping(email: String = "prototype@ridelink.app", displayName: String = "Prototype User") {
-        // Only available when prototype mode is enabled
-        if (isPrototypeMode) {
-            scope.launch {
-                _authState.value = AuthState.Loading
-                try {
-                    val devUser = User(
-                        id = "prototype_user_${System.currentTimeMillis()}",
-                        email = email,
-                        displayName = displayName,
-                        photoUrl = null,
-                        phoneNumber = null,
-                        isEmailVerified = true, 
-                        createdAt = System.currentTimeMillis(),
-                        updatedAt = System.currentTimeMillis()
-                    )
-                    _currentUser.value = devUser
-                    _authState.value = AuthState.Authenticated(devUser)
-                } catch (e: Exception) {
-                    _authState.value = AuthState.Error("Prototype bypass failed: ${e.message}")
-                }
+
+
+    fun bypassLoginForPrototyping(
+        email: String = "tester@ridelink.dev",
+        displayName: String = "Prototype User"
+    ) {
+        if (!isPrototypeMode) {
+            _authState.value = AuthState.Error("Prototype mode is disabled")
+            return
+        }
+
+        scope.launch {
+            _authState.value = AuthState.Loading
+            try {
+                val fakeUser = User(
+                    id = "proto_${System.currentTimeMillis()}",
+                    email = email,
+                    displayName = displayName,
+                    isEmailVerified = true,
+                    // Use system time for proto user creation, Firestore timestamp is handled elsewhere
+                    createdAt = System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis()
+                )
+
+                // Save to Firestore to simulate a persistent user record
+                authRepository.saveUserToFirestore(fakeUser)
+
+                _currentUser.value = fakeUser
+                _authState.value = AuthState.Authenticated(fakeUser)
+            } catch (e: Exception) {
+                _authState.value = AuthState.Error("Prototype login failed: ${e.message}")
             }
         }
     }
-    
-    // Check if prototype mode is enabled
+
+
+    fun clearError() {
+        if (_authState.value is AuthState.Error) {
+            // If there's an error, revert to unauthenticated only if there's no current user
+            if (_currentUser.value == null) {
+                _authState.value = AuthState.Unauthenticated
+            } else {
+                _authState.value = AuthState.Authenticated(_currentUser.value!!)
+            }
+        }
+    }
+
     fun isPrototypeModeEnabled(): Boolean = isPrototypeMode
 }

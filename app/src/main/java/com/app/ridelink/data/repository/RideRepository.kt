@@ -1,25 +1,22 @@
 package com.app.ridelink.data.repository
 
-import com.app.ridelink.data.dao.RideDao
-import com.app.ridelink.data.dao.UserDao
 import com.app.ridelink.data.model.Ride
-import com.app.ridelink.data.model.RideWithDriver
 import com.app.ridelink.data.model.RideSearchFilters
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.ListenerRegistration
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import java.util.UUID
-import android.util.Log
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 class RideRepository @Inject constructor(
-    private val rideDao: RideDao,
-    private val userDao: UserDao
+    private val firestore: FirebaseFirestore
 ) {
-    
-    /**
-     * Create a new ride
-     */
+    private val ridesCollection = firestore.collection("rides")
+
     suspend fun createRide(
         driverId: String,
         title: String,
@@ -38,9 +35,7 @@ class RideRepository @Inject constructor(
         recurringDays: String = ""
     ): Result<String> {
         return try {
-            val rideId = UUID.randomUUID().toString()
             val ride = Ride(
-                id = rideId,
                 driverId = driverId,
                 title = title,
                 description = description,
@@ -57,168 +52,159 @@ class RideRepository @Inject constructor(
                 smokingAllowed = smokingAllowed,
                 recurringDays = recurringDays
             )
-            
-            rideDao.insertRide(ride)
-            Log.d("RideLink", "RideRepository: Created ride with ID: $rideId")
-            Result.success(rideId)
+
+            val docRef = ridesCollection.add(ride).await()
+            docRef.update("id", docRef.id).await()
+
+            Result.success(docRef.id)
         } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error creating ride: ${e.message}", e)
             Result.failure(e)
         }
     }
-    
-    /**
-     * Get available rides
-     */
-    suspend fun getAvailableRides(): List<Ride> {
-        return try {
-            val rides = rideDao.getAvailableRides()
-            Log.d("RideLink", "RideRepository: Found ${rides.size} available rides")
-            rides
-        } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error getting available rides: ${e.message}", e)
-            emptyList()
-        }
-    }
-    
-    /**
-     * Search rides with filters
-     */
-    suspend fun searchRides(filters: RideSearchFilters): List<Ride> {
-        return try {
-            val rides = rideDao.searchRides(
-                originAddress = filters.originAddress,
-                destinationAddress = filters.destinationAddress,
-                maxPrice = filters.maxPrice,
-                minSeats = filters.minSeats,
-                petsAllowed = filters.petsAllowed,
-                vehicleType = filters.vehicleType
-            )
-            Log.d("RideLink", "RideRepository: Found ${rides.size} rides matching filters")
-            rides
-        } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error searching rides: ${e.message}", e)
-            emptyList()
-        }
-    }
-    
-    /**
-     * Get rides by driver
-     */
-    suspend fun getRidesByDriver(driverId: String): List<Ride> {
-        return try {
-            val rides = rideDao.getRidesByDriver(driverId)
-            Log.d("RideLink", "RideRepository: Found ${rides.size} rides for driver: $driverId")
-            rides
-        } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error getting rides by driver: ${e.message}", e)
-            emptyList()
-        }
-    }
-    
-    /**
-     * Get rides by driver as Flow
-     */
-    fun getRidesByDriverFlow(driverId: String): Flow<List<Ride>> {
-        return rideDao.getRidesByDriverFlow(driverId)
-    }
-    
-    /**
-     * Get ride by ID
-     */
-    suspend fun getRideById(rideId: String): Ride? {
-        return try {
-            val ride = rideDao.getRideById(rideId)
-            if (ride != null) {
-                Log.d("RideLink", "RideRepository: Found ride: $rideId")
-            } else {
-                Log.w("RideLink", "RideRepository: Ride not found: $rideId")
+
+    fun getAvailableRidesFlow(): Flow<List<Ride>> = callbackFlow {
+        val query = ridesCollection
+            .whereEqualTo("isActive", true)
+            .whereGreaterThanOrEqualTo("departureTime", System.currentTimeMillis())
+
+        val listener = query.addSnapshotListener { snapshot, e ->
+            if (e != null) {
+                trySend(emptyList())
+                return@addSnapshotListener
             }
-            ride
-        } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error getting ride by ID: ${e.message}", e)
-            null
+            val rides = snapshot?.toObjects(Ride::class.java) ?: emptyList()
+            trySend(rides)
         }
+
+        awaitClose { listener.remove() }
     }
-    
-    /**
-     * Get ride by ID as Flow
-     */
-    fun getRideByIdFlow(rideId: String): Flow<Ride?> {
-        return rideDao.getRideByIdFlow(rideId)
-    }
-    
-    /**
-     * Insert a ride directly (for simple ride creation)
-     */
-    suspend fun insertRide(ride: Ride): Result<Unit> {
-        return try {
-            rideDao.insertRide(ride)
-            Log.d("RideLink", "RideRepository: Inserted ride: ${ride.id}")
-            Result.success(Unit)
-        } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error inserting ride: ${e.message}", e)
-            Result.failure(e)
+
+    fun searchRidesFlow(filters: RideSearchFilters): Flow<List<Ride>> = callbackFlow {
+        var query = ridesCollection
+            .whereEqualTo("isActive", true)
+            .whereGreaterThanOrEqualTo("departureTime", filters.departureDate ?: System.currentTimeMillis())
+
+        if (!filters.originAddress.isNullOrBlank()) {
+            query = query.whereEqualTo("originAddress", filters.originAddress)
         }
+        if (!filters.destinationAddress.isNullOrBlank()) {
+            query = query.whereEqualTo("destinationAddress", filters.destinationAddress)
+        }
+        if (filters.maxPrice != null) {
+            query = query.whereLessThanOrEqualTo("pricePerSeat", filters.maxPrice)
+        }
+        if (filters.petsAllowed == true) {
+            query = query.whereEqualTo("petsAllowed", true)
+        }
+        if (!filters.vehicleType.isNullOrBlank()) {
+            query = query.whereEqualTo("vehicleType", filters.vehicleType)
+        }
+
+        val listener = query.addSnapshotListener { snapshot, e ->
+            if (e != null) {
+                trySend(emptyList())
+                return@addSnapshotListener
+            }
+
+            val allRides = snapshot?.toObjects(Ride::class.java) ?: emptyList()
+
+            val filteredRides = allRides.filter { ride ->
+                filters.minSeats == null || ride.availableSeats >= filters.minSeats
+            }
+            trySend(filteredRides)
+        }
+
+        awaitClose { listener.remove() }
     }
-    
-    /**
-     * Update ride
-     */
+
+    fun getRidesByDriverFlow(driverId: String): Flow<List<Ride>> = callbackFlow {
+        val query = ridesCollection
+            .whereEqualTo("driverId", driverId)
+            .whereEqualTo("isActive", true)
+
+        val listener = query.addSnapshotListener { snapshot, e ->
+            if (e != null) {
+                trySend(emptyList())
+                return@addSnapshotListener
+            }
+            val rides = snapshot?.toObjects(Ride::class.java) ?: emptyList()
+            trySend(rides)
+        }
+
+        awaitClose { listener.remove() }
+    }
+
+    fun getRideByIdFlow(rideId: String): Flow<Ride?> = callbackFlow {
+        val documentRef = ridesCollection.document(rideId)
+
+        val listener = documentRef.addSnapshotListener { snapshot, e ->
+            if (e != null) {
+                trySend(null)
+                return@addSnapshotListener
+            }
+            val ride = snapshot?.toObject(Ride::class.java)
+            trySend(ride)
+        }
+
+        awaitClose { listener.remove() }
+    }
+
     suspend fun updateRide(ride: Ride): Result<Unit> {
         return try {
-            rideDao.updateRide(ride.copy(updatedAt = System.currentTimeMillis()))
-            Log.d("RideLink", "RideRepository: Updated ride: ${ride.id}")
+            ridesCollection.document(ride.id).set(ride.copy(updatedAt = System.currentTimeMillis())).await()
             Result.success(Unit)
         } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error updating ride: ${e.message}", e)
             Result.failure(e)
         }
     }
-    
-    /**
-     * Book seats for a ride
-     */
+
     suspend fun bookSeats(rideId: String, seatsBooked: Int): Result<Boolean> {
         return try {
-            val rowsAffected = rideDao.bookSeats(rideId, seatsBooked)
-            val success = rowsAffected > 0
-            if (success) {
-                Log.d("RideLink", "RideRepository: Booked $seatsBooked seats for ride: $rideId")
-            } else {
-                Log.w("RideLink", "RideRepository: Failed to book seats - insufficient availability")
+            firestore.runTransaction { transaction ->
+                val rideRef = ridesCollection.document(rideId)
+                val snapshot = transaction.get(rideRef)
+                val ride = snapshot.toObject(Ride::class.java)
+
+                if (ride == null) {
+                    throw Exception("Ride not found.")
+                }
+
+                val newAvailableSeats = ride.availableSeats - seatsBooked
+
+                if (newAvailableSeats >= 0) {
+                    transaction.update(rideRef, "availableSeats", newAvailableSeats)
+                    transaction.update(rideRef, "updatedAt", System.currentTimeMillis())
+                    true
+                } else {
+                    false
+                }
+            }.await().let { success ->
+                if (success) Result.success(true) else Result.success(false)
             }
-            Result.success(success)
         } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error booking seats: ${e.message}", e)
             Result.failure(e)
         }
     }
-    
-    /**
-     * Cancel/deactivate a ride
-     */
+
     suspend fun cancelRide(rideId: String): Result<Unit> {
         return try {
-            rideDao.deactivateRide(rideId)
-            Log.d("RideLink", "RideRepository: Cancelled ride: $rideId")
+            ridesCollection.document(rideId).update(
+                mapOf(
+                    "isActive" to false,
+                    "updatedAt" to System.currentTimeMillis()
+                )
+            ).await()
             Result.success(Unit)
         } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error cancelling ride: ${e.message}", e)
             Result.failure(e)
         }
     }
-    
-    /**
-     * Delete a ride
-     */
+
     suspend fun deleteRide(rideId: String): Result<Unit> {
         return try {
-            rideDao.deleteRideById(rideId)
-            Log.d("RideLink", "RideRepository: Deleted ride: $rideId")
+            ridesCollection.document(rideId).delete().await()
             Result.success(Unit)
         } catch (e: Exception) {
-            Log.e("RideLink", "RideRepository: Error deleting ride: ${e.message}", e)
             Result.failure(e)
         }
     }

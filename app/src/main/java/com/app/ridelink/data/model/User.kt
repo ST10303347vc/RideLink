@@ -1,20 +1,24 @@
 package com.app.ridelink.data.model
 
-import androidx.room.Entity
-import androidx.room.PrimaryKey
+import com.google.firebase.firestore.Exclude
+import com.google.firebase.firestore.IgnoreExtraProperties
 
-@Entity(tableName = "users")
+
+@IgnoreExtraProperties
 data class User(
-    @PrimaryKey
-    val id: String,
-    val email: String,
-    val displayName: String?,
-    val photoUrl: String?,
-    val phoneNumber: String?,
+
+    val id: String = "",
+    val email: String = "",
+    val displayName: String? = null,
+    val photoUrl: String? = null,
+    val phoneNumber: String? = null,
     val isEmailVerified: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
-)
+) {
+
+    constructor() : this(id = "")
+}
 
 data class UserPreferences(
     val notificationsEnabled: Boolean = true,

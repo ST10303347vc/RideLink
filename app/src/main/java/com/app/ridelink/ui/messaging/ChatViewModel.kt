@@ -26,225 +26,197 @@ class ChatViewModel @Inject constructor(
     private val messagingRepository: MessagingRepository,
     private val authenticationManager: AuthenticationManager
 ) : ViewModel() {
-    
+
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
-    
-    private var currentConversationId: String? = null
-    
+
+    private val currentConversationIdFlow = MutableStateFlow<String?>(null)
+
     init {
-        // Get current user ID
+        // 1. Observe current user ID for authentication context
         viewModelScope.launch {
             authenticationManager.currentUser.collect { user ->
                 _uiState.value = _uiState.value.copy(currentUserId = user?.id)
             }
         }
-    }
-    
-    /**
-     * Load conversation and messages
-     */
-    fun loadConversation(conversationId: String) {
-        Log.d("RideLink", "ChatViewModel: Loading conversation with ID: $conversationId")
-        currentConversationId = conversationId
-        _uiState.value = _uiState.value.copy(isLoading = true, error = null)
-        
-        viewModelScope.launch {
-            try {
-                val currentUserId = _uiState.value.currentUserId
-                Log.d("RideLink", "ChatViewModel: Current user ID: $currentUserId")
-                if (currentUserId != null) {
-                    // Launch both flows concurrently
-                    launch {
-                        // Load conversation details
-                        messagingRepository.getConversationDetails(conversationId, currentUserId)
-                            .collect { details ->
-                                Log.d("RideLink", "ChatViewModel: Loaded conversation details: $details")
-                                _uiState.value = _uiState.value.copy(
-                                    conversationDetails = details,
-                                    isLoading = false
-                                )
-                            }
+
+        // 2. Combine all necessary real-time flows based on the conversation ID
+        currentConversationIdFlow
+            .filterNotNull()
+            .combine(_uiState.filter { it.currentUserId != null }.map { it.currentUserId!! }) { conversationId, currentUserId ->
+                // Create a Flow that combines conversation details and messages for the specific conversation
+                try {
+                    val detailsFlow = messagingRepository.getconversa(conversationId)
+                        .map { it ?: throw Exception("Conversation details not found.") }
+
+                    val messagesFlow = messagingRepository.getMessagesForConversation(conversationId)
+
+                    detailsFlow.combine(messagesFlow) { details, messages ->
+                        details to messages
+                    }.catch { e ->
+                        Log.e("RideLink", "ChatViewModel: Error combining flows: ${e.message}")
+                        emit(null to emptyList<MessageWithSender>()) // Emit empty on failure
                     }
-                    
-                    launch {
-                        // Load messages
-                        messagingRepository.getMessagesForConversation(conversationId)
-                            .collect { messages ->
-                                Log.d("RideLink", "ChatViewModel: Loaded ${messages.size} messages for conversation $conversationId")
-                                _uiState.value = _uiState.value.copy(
-                                    messages = messages,
-                                    isLoading = false
-                                )
-                            }
-                    }
-                    
-                    // Mark messages as read
-                    markMessagesAsRead()
-                } else {
-                    Log.e("RideLink", "ChatViewModel: User not authenticated")
-                    _uiState.value = _uiState.value.copy(
-                        error = "User not authenticated",
+                } catch (e: Exception) {
+                    Log.e("RideLink", "ChatViewModel: Error setting up flows: ${e.message}")
+                    flowOf(null to emptyList<MessageWithSender>()) // Return flow of null/empty on setup failure
+                }
+            }
+            .flattenConcat()
+            .filterNotNull()
+            .onEach { (details, messages) ->
+                _uiState.update { currentState ->
+                    currentState.copy(
+                        conversationDetails = details,
+                        messages = messages,
+                        isLoading = false,
+                        error = null
+                    )
+                }
+                // Mark messages as read whenever a new batch arrives
+                currentConversationIdFlow.value?.let { markMessagesAsRead(it) }
+            }
+            .catch { e ->
+                _uiState.update { currentState ->
+                    currentState.copy(
+                        error = e.message ?: "Real-time chat update failed.",
                         isLoading = false
                     )
                 }
-            } catch (e: Exception) {
-                Log.e("RideLink", "ChatViewModel: Error loading conversation: ${e.message}", e)
-                _uiState.value = _uiState.value.copy(
-                    error = e.message ?: "Failed to load conversation",
-                    isLoading = false
-                )
             }
-        }
+            .launchIn(viewModelScope)
     }
-    
+
+    /**
+     * Set the conversation ID to start listening for real-time updates.
+     */
+    fun loadConversation(conversationId: String) {
+        Log.d("RideLink", "ChatViewModel: Loading conversation with ID: $conversationId")
+        _uiState.value = _uiState.value.copy(isLoading = true, error = null)
+        currentConversationIdFlow.value = conversationId
+    }
+
     /**
      * Send a text message
      */
     fun sendMessage(content: String) {
-        val conversationId = currentConversationId ?: return
+        val conversationId = currentConversationIdFlow.value ?: return
         val currentUserId = _uiState.value.currentUserId ?: return
-        val conversationDetails = _uiState.value.conversationDetails ?: return
-        
+        val participantId = _uiState.value.conversationDetails?.participant?.id ?: return
+
         if (content.isBlank()) return
-        
+
         _uiState.value = _uiState.value.copy(isSendingMessage = true)
-        
+
         viewModelScope.launch {
             val result = messagingRepository.sendMessage(
                 conversationId = conversationId,
                 senderId = currentUserId,
-                receiverId = conversationDetails.participant.id,
+                receiverId = participantId,
                 content = content.trim(),
                 messageType = MessageType.TEXT
             )
-            
-            when (result) {
-                is MessagingResult.Success<*> -> {
-                    _uiState.value = _uiState.value.copy(
-                        isSendingMessage = false,
-                        error = null
-                    )
-                }
-                is MessagingResult.Error -> {
-                    _uiState.value = _uiState.value.copy(
-                        isSendingMessage = false,
-                        error = result.message
-                    )
-                }
-                else -> {
-                    _uiState.value = _uiState.value.copy(isSendingMessage = false)
-                }
+
+            _uiState.update { currentState ->
+                currentState.copy(
+                    isSendingMessage = false,
+                    error = if (result is MessagingResult.Error) result.message else null
+                )
             }
         }
     }
-    
+
     /**
      * Send a location message
      */
     fun sendLocationMessage(latitude: Double, longitude: Double) {
-        val conversationId = currentConversationId ?: return
+        val conversationId = currentConversationIdFlow.value ?: return
         val currentUserId = _uiState.value.currentUserId ?: return
-        val conversationDetails = _uiState.value.conversationDetails ?: return
-        
+        val participantId = _uiState.value.conversationDetails?.participant?.id ?: return
+
         _uiState.value = _uiState.value.copy(isSendingMessage = true)
-        
+
         viewModelScope.launch {
             val locationContent = "Location: $latitude, $longitude"
             val result = messagingRepository.sendMessage(
                 conversationId = conversationId,
                 senderId = currentUserId,
-                receiverId = conversationDetails.participant.id,
+                receiverId = participantId,
                 content = locationContent,
                 messageType = MessageType.LOCATION
             )
-            
-            when (result) {
-                is MessagingResult.Success<*> -> {
-                    _uiState.value = _uiState.value.copy(
-                        isSendingMessage = false,
-                        error = null
-                    )
-                }
-                is MessagingResult.Error -> {
-                    _uiState.value = _uiState.value.copy(
-                        isSendingMessage = false,
-                        error = result.message
-                    )
-                }
-                else -> {
-                    _uiState.value = _uiState.value.copy(isSendingMessage = false)
-                }
+
+            _uiState.update { currentState ->
+                currentState.copy(
+                    isSendingMessage = false,
+                    error = if (result is MessagingResult.Error) result.message else null
+                )
             }
         }
     }
-    
+
     /**
      * Mark messages as read
      */
-    private fun markMessagesAsRead() {
-        val conversationId = currentConversationId ?: return
+    private fun markMessagesAsRead(conversationId: String) {
         val currentUserId = _uiState.value.currentUserId ?: return
-        
         viewModelScope.launch {
+            // Note: In a real-time system, this is idempotent. The repository handles Firestore updates.
             messagingRepository.markMessagesAsRead(conversationId, currentUserId)
         }
     }
-    
+
     /**
      * Clear error message
      */
     fun clearError() {
-        _uiState.value = _uiState.value.copy(error = null)
+        _uiState.update { it.copy(error = null) }
     }
-    
+
     /**
      * Create conversation with another user
      */
     fun createConversationWithUser(otherUserId: String, rideId: String? = null) {
         val currentUserId = _uiState.value.currentUserId ?: return
-        
-        _uiState.value = _uiState.value.copy(isLoading = true)
-        
+
+        _uiState.value = _uiState.value.copy(isLoading = true, error = null)
+
         viewModelScope.launch {
             val result = messagingRepository.createOrGetConversation(
                 user1Id = currentUserId,
                 user2Id = otherUserId,
                 rideId = rideId
             )
-            
+
             when (result) {
                 is MessagingResult.Success<*> -> {
                     val conversation = result.data as Conversation
-                    loadConversation(conversation.id)
+                    loadConversation(conversation.id) // This triggers the main flows in init{}
                 }
                 is MessagingResult.Error -> {
-                    _uiState.value = _uiState.value.copy(
-                        error = result.message,
-                        isLoading = false
-                    )
+                    _uiState.update { it.copy(error = result.message, isLoading = false) }
                 }
                 else -> {
-                    _uiState.value = _uiState.value.copy(isLoading = false)
+                    _uiState.update { it.copy(isLoading = false) }
                 }
             }
         }
     }
-    
+
     /**
      * Check if message is from current user
      */
     fun isMessageFromCurrentUser(message: MessageWithSender): Boolean {
         return message.senderId == _uiState.value.currentUserId
     }
-    
+
     /**
      * Format message timestamp
      */
     fun formatMessageTime(timestamp: Long): String {
         val now = System.currentTimeMillis()
         val diff = now - timestamp
-        
+
         return when {
             diff < 60_000 -> "Just now"
             diff < 3600_000 -> "${diff / 60_000}m ago"
